@@ -80,6 +80,72 @@ opcode Tremolo, aa, aak
 	xout ain1*kenv, ain2*kenv
 endop
 
+;===============================================================================
+; Helper UDO 1: In-place Insertion Sort & Median over first kN elements
+; Rejects isolated octave errors and transient pitch spikes.
+;===============================================================================
+opcode ArrayMedian, k, k[]k
+    kArr[], kN xin
+
+    kRes = 128
+    if (kN > 0) then
+        kI = 1
+        while (kI < kN) do
+            kKey   = kArr[kI]
+            kJ     = kI - 1
+            kShift = 1
+            while (kJ >= 0) && (kShift == 1) do
+                if (kArr[kJ] > kKey) then
+                    kArr[kJ + 1] = kArr[kJ]
+                    kJ -= 1
+                else
+                    kShift = 0
+                endif
+            od
+            kArr[kJ + 1] = kKey
+            kI += 1
+        od
+
+        kMid = int(kN / 2)
+        if (kN % 2 == 1) then
+            kRes = kArr[kMid]
+        else
+            kRes = 0.5 * (kArr[kMid - 1] + kArr[kMid])
+        endif
+    endif
+
+    xout kRes
+endop
+
+
+;===============================================================================
+; Helper UDO 2: Package perceptual features and publish channels atomically
+; Writes feature channels BEFORE incrementing listenerNoteEndTrig.
+;===============================================================================
+opcode EmitNoteEvent, k, k[]kkkkkkkk
+    kPitchBuf[], kPitchCount, kPeakRms, kOnsetTime, kOffsetTime, kPhraseStart, kMinDb, kMaxDb, kTrigIn xin
+
+    khowlong = max(kOffsetTime - kOnsetTime, 0)
+    kwhen    = max(kOnsetTime - kPhraseStart, 0)
+    kwhat    ArrayMedian kPitchBuf, kPitchCount
+
+    ; kPeakRms is already normalized to [0, 1] relative to 0dbfs
+    kpeak_min = max(kPeakRms, 0.0001)              ; -80 dBFS safety floor
+    kdb       = dbamp(kpeak_min)
+    kdb_span  = max(kMaxDb - kMinDb, 1)
+    khowloud  = limit((kdb - kMinDb) / kdb_span, 0, 1)
+
+    chnset kwhat,    "listenerWhat"
+    chnset khowloud, "listenerHowLoud"
+    chnset kwhen,    "listenerWhen"
+    chnset khowlong, "listenerHowLong"
+
+    kTrigOut = kTrigIn + 1
+    chnset kTrigOut, "listenerNoteEndTrig"
+
+    xout kTrigOut
+endop
+
 //---------------------------------------------
 // this instrument parses MIDI input
 //   to trigger the GM soundfont synthesis
@@ -406,44 +472,87 @@ endin
 // listener
 instr 99
     ain inch 1
+    ain dcblock2 ain                               ; Reject DC offset / startup thumps
 
-    kFastAtt    chnget "listenerFastAtt"    // Fast envelope attack (default 5ms)
-    kFastRel    chnget "listenerFastRel"    // Fast envelope release (default 20ms)
-    kSlowAtt    chnget "listenerSlowAtt"    // Slow envelope attack (default 20ms)
-    kSlowRel    chnget "listenerSlowRel"    // Slow envelope release (default 80ms)
-    kThresh     chnget "listenerThresh"     // Energy surge threshold above background (default 0.02)
-    kNoiseFloor chnget "listenerNoiseFloor" // Absolute silence floor (default 0.005)
-    kHoldTime   chnget "listenerHoldTime"   // Debounce time to avoid false offsets (default 20ms)
-    kSilenceThresh chnget "listenerSilenceThresh" // End-phrase threshold (default 1s)
+    ;---------------------------------------------------------------------------
+    ; 1. Read Control Channels & Apply Independent Per-Channel Defaults
+    ;---------------------------------------------------------------------------
+    kFastAtt       chnget "listenerFastAtt"        ; Fast env attack half-time (default 5 ms)
+    kFastRel       chnget "listenerFastRel"        ; Fast env release half-time (default 15 ms)
+    kSlowAtt       chnget "listenerSlowAtt"        ; Slow env attack half-time (default 20 ms)
+    kSlowRel       chnget "listenerSlowRel"        ; Slow env release half-time (default 60 ms)
+    kThresh        chnget "listenerThresh"         ; Onset energy surge threshold (default 0.02)
+    kNoiseFloor    chnget "listenerNoiseFloor"     ; Absolute silence floor (default 0.005)
+    kHoldTime      chnget "listenerHoldTime"       ; Offset debounce time (default 10 ms)
+    kSilenceThresh chnget "listenerSilenceThresh"  ; End-phrase silence threshold (default 1.0 s)
 
-    if kFastAtt == 0 then
-        kFastAtt    = 0.005
-        kFastRel    = 0.015
-        kSlowAtt    = 0.02
-        kSlowRel    = 0.06
-        kThresh     = 0.02
-        kNoiseFloor = 0.005
-        kHoldTime   = 0.01
-        kSilenceThresh = 1
-    endif
+    ; Optional tuning channels
+    kMinDb         chnget "listenerMinDb"          ; Loudness floor in dBFS (default -50)
+    kMaxDb         chnget "listenerMaxDb"          ; Loudness ceiling in dBFS (default -6)
+    kReOnsetThresh chnget "listenerReOnsetThresh"  ; Absolute surge for re-onset (default 1.5 * kThresh)
+    kReOnsetRatio  chnget "listenerReOnsetRatio"   ; Relative surge ratio for re-onset (default 1.4)
+    kRefractory    chnget "listenerRefractory"     ; Min note age before re-onset allowed (default 60 ms)
+    kPitchJumpSemi chnget "listenerPitchJumpSemi"  ; Semitone jump for legato slur (default 0.75)
 
-    // Slow release and drop ratio for the note-end detector
-    kHoldRel  = 0.3
-    kOffRatio = 0.5
+    kFastAtt       = (kFastAtt       == 0) ? 0.005 : kFastAtt
+    kFastRel       = (kFastRel       == 0) ? 0.015 : kFastRel
+    kSlowAtt       = (kSlowAtt       == 0) ? 0.020 : kSlowAtt
+    kSlowRel       = (kSlowRel       == 0) ? 0.060 : kSlowRel
+    kThresh        = (kThresh        == 0) ? 0.020 : kThresh
+    kNoiseFloor    = (kNoiseFloor    == 0) ? 0.005 : kNoiseFloor
+    kHoldTime      = (kHoldTime      == 0) ? 0.010 : kHoldTime
+    kSilenceThresh = (kSilenceThresh == 0) ? 1.000 : kSilenceThresh
 
-    krms rms ain, 100
+    kMinDb         = (kMinDb         == 0) ? -50   : kMinDb
+    kMaxDb         = (kMaxDb         == 0) ? -6    : kMaxDb
+    kReOnsetThresh = (kReOnsetThresh == 0) ? (kThresh * 1.5) : kReOnsetThresh
+    kReOnsetRatio  = (kReOnsetRatio  == 0) ? 1.40  : kReOnsetRatio
+    kRefractory    = (kRefractory    == 0) ? 0.060 : kRefractory
+    kPitchJumpSemi = (kPitchJumpSemi == 0) ? 0.75  : kPitchJumpSemi
 
-    kfast init 0
-    kslow init 0
-    khold init 0
+    kMinTime = 1 / kr
+    kFastAtt = max(kFastAtt, kMinTime)
+    kFastRel = max(kFastRel, kMinTime)
+    kSlowAtt = max(kSlowAtt, kMinTime)
+    kSlowRel = max(kSlowRel, kMinTime)
+
+    ; Structural constants
+    kHoldRel       = 0.3
+    kOffRatio      = 0.5
+    iHalfTo60dB    = 9.965784
+    iHopLo         = 2048
+    iHopHi         = 512
+    iWinGuard      = 2.5
+    iMaxPitchBuf   = 256
+    iPitchJumpHops = 2
+
+    ;---------------------------------------------------------------------------
+    ; 2. Front-End Envelope Followers & Dual Pitch Tracking
+    ;---------------------------------------------------------------------------
+    krms = rms(ain, 100) / 0dbfs
+
+    kfast lagud krms, kFastAtt * iHalfTo60dB, kFastRel * iHalfTo60dB, 0
+    kslow lagud krms, kSlowAtt * iHalfTo60dB, kSlowRel * iHalfTo60dB, 0
+
+    ; Explicit resettable one-pole filter for khold
+    khold        init 0
+    kHoldEnvTime = (krms > khold) ? kSlowAtt : kHoldRel
+    kHoldAlpha   = pow(0.5, 1 / (kr * max(kHoldEnvTime, kMinTime)))
+    khold        = krms + kHoldAlpha * (khold - krms)
+
     kprev_fast init 0
 
-    kFastTime = (krms > kfast) ? kFastAtt : kFastRel
-    kfast portk krms , kFastTime
-    kSlowTime = (krms > kslow) ? kSlowAtt : kSlowRel
-    kslow portk krms , kSlowTime
-    kHoldEnvTime = (krms > khold) ? kSlowAtt : kHoldRel
-    khold portk krms , kHoldEnvTime
+    kfreq_lo, kamp_lo ptrack ain, iHopLo
+    kfreq_hi, kamp_hi ptrack ain, iHopHi
+
+    ;---------------------------------------------------------------------------
+    ; 3. State Initialization
+    ;---------------------------------------------------------------------------
+    iNoteEndInit   chnget "listenerNoteEndTrig"
+    iPhraseEndInit chnget "listenerPhraseEndTrig"
+
+    kNoteEndTrig   init iNoteEndInit
+    kPhraseEndTrig init iPhraseEndInit
 
     konset         init 0
     kbelow         init 0
@@ -451,41 +560,228 @@ instr 99
 
     kOnsetTime     init 0
     kOffsetTime    init 0
+    kDipStart      init 0
     kLastNoteEnd   init 0
     kPhraseStart   init 0
     kPhraseActive  init 0
 
-    kNoteEndTrig   init 0
-    kPhraseEndTrig init 0
+    kPitchBuf[]    init iMaxPitchBuf
+    kPitchCount    init 0
+    kRefSum        init 0
+    kRefCount      init 0
+    kRefLocked     init 0
+    kLastMidi      init 0
+    kLastSampleAge init -1
 
-    kmidi_sum      init 0
-    kmidi_count    init 0
+    kReOnsetArmed  init 0
+    kJumpHops      init 0
+    kJumpTarget    init 0
+    kJumpStart     init 0
+
     kpeak_rms      init 0
     kpeak_db_lo    init -90
     kpeak_db_hi    init -90
     kused_low      init 0
     kfreeze        init 0
 
-    // dual pitch tracking with different window sizes
-    kfreq_lo, kamp_lo ptrack ain, 2048
-    kfreq_hi, kamp_hi ptrack ain, 512
+    kDoEmit        = 0
+    kDoStart       = 0
+    kPitchReOnset  = 0
+    kNow           = timeinsts()
+    kNextOnsetTime = kNow
 
-    // onset
-    if (kfast > kslow + kThresh) && (kfast > kprev_fast) && (konset == 0) then
-        konset     = 1
-        kOnsetTime = timeinsts()
-        kpeak_rms   = krms
+    ;---------------------------------------------------------------------------
+    ; 4. State Machine: Onset, Active Tracking, Armed Re-Onset, Offset
+    ;---------------------------------------------------------------------------
+    if (konset == 0) then
+        if (kfast > kslow + kThresh) && (kfast > kprev_fast) then
+            kDoStart       = 1
+            kNextOnsetTime = kNow
+        endif
 
-	//Reset values
-        kbelow     = 0
-        kmidi_sum   = 0
-        kmidi_count = 0
-        kpeak_db_lo = -90
-        kpeak_db_hi = -90
-        kused_low   = 0
-        kfreeze     = 0
-        khold       = kfast
-        
+    else
+        if (krms > kpeak_rms) then
+            kpeak_rms = krms
+        endif
+
+        kpeak_db_lo = max(kamp_lo, kpeak_db_lo)
+        kpeak_db_hi = max(kamp_hi, kpeak_db_hi)
+        kage        = kNow - kOnsetTime
+
+        ; Arm energy re-onset ONLY after initial attack transient settles
+        if (kage >= kRefractory) && (kfast <= kslow + kThresh * 0.5) then
+            kReOnsetArmed = 1
+        endif
+
+        ; Tracker validity with 2.5x hop overlap guard
+        klo_valid = 0
+        if (kage >= (iWinGuard * iHopLo / sr)) && (kfreq_lo >= 30) && (kfreq_lo <= 3500) && (kamp_lo > -70) && (kamp_lo > kpeak_db_lo - 15) then
+            klo_valid = 1
+        endif
+
+        khi_valid = 0
+        if (kage >= (iWinGuard * iHopHi / sr)) && (kfreq_hi >= 250) && (kfreq_hi <= 3500) && (kamp_hi > -70) && (kamp_hi > kpeak_db_hi - 15) then
+            khi_valid = 1
+        endif
+
+        ; Hierarchical pitch selection & buffer flush when low tracker matures
+        kfreq_used    = 0
+        kActiveHopSec = iHopHi / sr
+
+        if (klo_valid == 1) && (kfreeze == 0) then
+            if (kused_low == 0) then
+                kPitchCount    = 0
+                kRefSum        = 0
+                kRefCount      = 0
+                kRefLocked     = 0
+                kJumpHops      = 0
+                kLastSampleAge = -1
+                kused_low      = 1
+            endif
+            kfreq_used    = kfreq_lo
+            kActiveHopSec = iHopLo / sr
+        elseif (khi_valid == 1) && (kused_low == 0) && (kfreeze == 0) then
+            kfreq_used    = kfreq_hi
+            kActiveHopSec = iHopHi / sr
+        endif
+
+        ; Hop-gated pitch accumulation & locked legato slur detection
+        if (kfreeze == 0) && (kfreq_used > 0) then
+            if (kLastSampleAge < 0) || ((kage - kLastSampleAge) >= kActiveHopSec) then
+                kLastSampleAge = kage
+                kmidi          = ftom(kfreq_used)
+
+                if (kRefLocked == 0) then
+                    ; Collect hops freely until 2 consecutive hops agree on pitch
+                    if (kPitchCount < iMaxPitchBuf) then
+                        kPitchBuf[kPitchCount] = kmidi
+                        kPitchCount += 1
+                    endif
+
+                    if (kRefCount == 0) then
+                        kLastMidi = kmidi
+                        kRefCount = 1
+                    elseif (abs(kmidi - kLastMidi) < kPitchJumpSemi) then
+                        kRefLocked = 1
+                        kRefSum    = kLastMidi + kmidi
+                        kRefCount  = 2
+                    else
+                        kLastMidi  = kmidi
+                    endif
+                else
+                    kRefMidi = kRefSum / kRefCount
+                    if (abs(kmidi - kRefMidi) < kPitchJumpSemi) then
+                        ; Stable pitch continuation
+                        kJumpHops = 0
+                        if (kPitchCount < iMaxPitchBuf) then
+                            kPitchBuf[kPitchCount] = kmidi
+                            kPitchCount += 1
+                        endif
+                        kRefSum   += kmidi
+                        kRefCount += 1
+                    elseif (kused_low == 1) && (kage >= kRefractory) && (kbelow == 0) then
+                        ; Candidate legato slur (high-res tracker only)
+                        if (kJumpHops == 0) then
+                            kJumpTarget = kmidi
+                            kJumpHops   = 1
+                            kJumpStart  = kNow
+                        elseif (abs(kmidi - kJumpTarget) < kPitchJumpSemi) then
+                            kJumpHops  += 1
+                            kJumpTarget = 0.5 * (kJumpTarget + kmidi)
+                            if (kJumpHops >= iPitchJumpHops) then
+                                kPitchReOnset = 1
+                            endif
+                        else
+                            kJumpTarget = kmidi
+                            kJumpHops   = 1
+                            kJumpStart  = kNow
+                        endif
+                    endif
+                endif
+            endif
+        endif
+
+        ; Armed energy re-onset vs. confirmed pitch slur vs. normal offset
+        kEnergyReOnset = 0
+        if (kReOnsetArmed == 1) && (kbelow == 0) then
+            if (kfast > kslow + kReOnsetThresh) && (kfast > kslow * kReOnsetRatio) && (kfast > kprev_fast) then
+                kEnergyReOnset = 1
+            endif
+        endif
+
+        if (kEnergyReOnset == 1) then
+            kDoEmit        = 1
+            kOffsetTime    = kNow
+            kDoStart       = 1
+            kNextOnsetTime = kNow
+
+        elseif (kPitchReOnset == 1) then
+            kDoEmit        = 1
+            kOffsetTime    = kJumpStart
+            kDoStart       = 1
+            kNextOnsetTime = kJumpStart
+
+        else
+            if (kfast < khold * kOffRatio) || (kfast < kNoiseFloor) then
+                if (kbelow == 0) then
+                    kDipStart = kNow
+                    kfreeze   = 1
+                endif
+                kbelow += 1
+
+                if (kbelow > khold_samps) then
+                    kDoEmit     = 1
+                    kOffsetTime = kDipStart
+                    konset      = 0
+                endif
+            else
+                kbelow  = 0
+                kfreeze = 0
+            endif
+        endif
+    endif
+
+    ;---------------------------------------------------------------------------
+    ; 5. Execute Note Emission & Reset / Start Actions
+    ;---------------------------------------------------------------------------
+    if (kDoEmit == 1) then
+        kNoteEndTrig EmitNoteEvent kPitchBuf, kPitchCount, kpeak_rms, kOnsetTime, kOffsetTime, kPhraseStart, kMinDb, kMaxDb, kNoteEndTrig
+        kLastNoteEnd = kOffsetTime
+    endif
+
+    if (kDoStart == 1) then
+        konset         = 1
+        kOnsetTime     = kNextOnsetTime
+        kpeak_rms      = krms
+
+        kbelow         = 0
+        kDipStart      = 0
+        kPitchCount    = 0
+        kRefSum        = 0
+        kRefCount      = 0
+        kRefLocked     = 0
+        kLastMidi      = 0
+        kLastSampleAge = -1
+        kReOnsetArmed  = 0
+        kJumpHops      = 0
+        kpeak_db_lo    = -90
+        kpeak_db_hi    = -90
+        kused_low      = 0
+        kfreeze        = 0
+        khold          = kfast
+
+        ; Preserve low-tracker lock and pitch seed when started by a pitch slur
+        if (kPitchReOnset == 1) then
+            kused_low      = 1
+            kPitchBuf[0]   = kJumpTarget
+            kPitchCount    = 1
+            kRefSum        = kJumpTarget
+            kRefCount      = 1
+            kRefLocked     = 1
+            kLastMidi      = kJumpTarget
+            kLastSampleAge = kNow - kOnsetTime
+        endif
+
         if (kPhraseActive == 0) then
             kPhraseStart  = kOnsetTime
             kPhraseActive = 1
@@ -494,117 +790,17 @@ instr 99
 
     kprev_fast = kfast
 
-    // offset
-    if (konset == 1) then
-        if (krms > kpeak_rms) then
-            kpeak_rms = krms
-        endif
-
-        kpeak_db_lo = (kamp_lo > kpeak_db_lo) ? kamp_lo : kpeak_db_lo
-        kpeak_db_hi = (kamp_hi > kpeak_db_hi) ? kamp_hi : kpeak_db_hi
-        kage = timeinsts() - kOnsetTime
-        
-        // low tracker if 2048 window is valid
-        // high tracker else
-        klo_valid = 0
-        if (kage >= (2 * 2048 / sr)) && (kfreq_lo >= 30) && (kfreq_lo <= 3500) && (kamp_lo > -70) && (kamp_lo > kpeak_db_lo - 15) then
-            klo_valid = 1
-        endif
-        khi_valid = 0
-        if (kage >= (2 * 512 / sr)) && (kfreq_hi >= 250) && (kfreq_hi <= 3500) && (kamp_hi > -70) && (kamp_hi > kpeak_db_hi - 15) then
-            khi_valid = 1
-        endif
-
-        kfreq_used = 0
-        if (klo_valid == 1) && (kfreeze == 0) then
-            if (kused_low == 0) then
-                kmidi_sum = 0
-                kmidi_count = 0
-                kused_low = 1
-            endif
-            kfreq_used = kfreq_lo
-        elseif (khi_valid == 1) && (kused_low == 0) then
-            kfreq_used = kfreq_hi
-        endif
-
-        if (kfreeze == 0) && (kfreq_used > 0) then
-            kmidi = ftom(kfreq_used)
-            kmidi_sum = kmidi_sum + kmidi
-            kmidi_count = kmidi_count + 1
-        endif
-
-        if (kfast < khold * kOffRatio) || (kfast < kNoiseFloor) then
-            if (kbelow == 0) then
-                kfreeze = 1
-            endif
-            kbelow = kbelow + 1
-
-            if (kbelow > khold_samps) then
-                konset       = 0
-                kOffsetTime  = timeinsts()
-                kLastNoteEnd = kOffsetTime
-
-                khowlong = kOffsetTime - kOnsetTime
-                kwhen = kOnsetTime - kPhraseStart
-
-                if (kmidi_count > 0) then
-                    kwhat = kmidi_sum / kmidi_count
-                else
-                    kwhat = 128
-                endif
-
-                kpeak_min = (kpeak_rms > 0.001) ? kpeak_rms : 0.001 //40dB
-                kdb = dbfsamp(kpeak_min)
-                khowloud = (kdb - (-40)) / ((0) - (-40))
-                khowloud = (khowloud < 0) ? 0 : ((khowloud > 1) ? 1 : khowloud)
-
-                chnset kwhat,    "listenerWhat"
-                chnset khowloud, "listenerHowLoud"
-                chnset kwhen,    "listenerWhen"
-                chnset khowlong, "listenerHowLong"
-
-                kNoteEndTrig = kNoteEndTrig + 1
-                chnset kNoteEndTrig, "listenerNoteEndTrig"
-            endif
-        else
-            kbelow = 0
-        endif
-    endif
-
+    ;---------------------------------------------------------------------------
+    ; 6. Phrase Boundary Detection
+    ;---------------------------------------------------------------------------
     if (konset == 0) && (kPhraseActive == 1) then
-        kSilence = timeinsts() - kLastNoteEnd
+        kSilence = kNow - kLastNoteEnd
         if (kSilence >= kSilenceThresh) then
             kPhraseActive  = 0
-            kPhraseEndTrig = kPhraseEndTrig + 1
+            kPhraseEndTrig += 1
             chnset kPhraseEndTrig, "listenerPhraseEndTrig"
         endif
     endif
-endin
-
-// reverb
-instr 100
-	a1, a2 freeverb garev1, garev2, 0.7, 0.35	
-
-	//send to master
-	gaLeft = gaLeft + a1
-	gaRight = gaRight + a2
-	garev1 = 0
-	garev2 = 0
-endin
-
-// delay
-instr 105
-	kdt table p4, 30
-	kfb table p4, 31
-	adl delayr 2.0
-	aecho  deltapi kdt
-	adel = gadel[p4] + aecho*kfb
-	delayw adel
-	gadel[p4] = 0
-	if kdt > 0 then
-		gaLeft = gaLeft + aecho
-		gaRight = gaRight + aecho
-	endif
 endin
 
 // chorus
@@ -640,8 +836,6 @@ instr 200
 	turnoff2 10, 0, 0
 	turnoff2 12, 0, 0
 	turnoff2 1, 0, 0
-	turnoff2 100, 0, 0
-	turnoff2 105, 0, 0
 	turnoff2 107, 0, 0
 	turnoff2 110, 0, 0
 
@@ -649,7 +843,6 @@ instr 200
 	turnoff3 12
 	turnoff3 1
 	turnoff3 100
-	turnoff3 105
 	turnoff3 107
 	turnoff3 110
 	schedule(300, .1, 1)
