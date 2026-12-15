@@ -803,6 +803,32 @@ instr 99
     endif
 endin
 
+// reverb
+instr 100
+	a1, a2 freeverb garev1, garev2, 0.7, 0.35	
+
+	//send to master
+	gaLeft = gaLeft + a1
+	gaRight = gaRight + a2
+	garev1 = 0
+	garev2 = 0
+endin
+
+// delay
+instr 105
+	kdt table p4, 30
+	kfb table p4, 31
+	adl delayr 2.0
+	aecho  deltapi kdt
+	adel = gadel[p4] + aecho*kfb
+	delayw adel
+	gadel[p4] = 0
+	if kdt > 0 then
+		gaLeft = gaLeft + aecho
+		gaRight = gaRight + aecho
+	endif
+endin
+
 // chorus
 instr 107
 	krate table p4, 38 
@@ -842,7 +868,6 @@ instr 200
 	turnoff3 10
 	turnoff3 12
 	turnoff3 1
-	turnoff3 100
 	turnoff3 107
 	turnoff3 110
 	schedule(300, .1, 1)
@@ -852,7 +877,6 @@ endin
 // turn everything back on
 instr 300
 	schedule(1, 0, -1)
-	schedule(100, 0, -1)
 	schedule(110, 0, -1)
 endin
 
