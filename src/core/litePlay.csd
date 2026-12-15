@@ -862,12 +862,16 @@ instr 200
 	turnoff2 10, 0, 0
 	turnoff2 12, 0, 0
 	turnoff2 1, 0, 0
+	turnoff2 100, 0, 0
+	turnoff2 105, 0, 0
 	turnoff2 107, 0, 0
 	turnoff2 110, 0, 0
 
 	turnoff3 10
 	turnoff3 12
 	turnoff3 1
+	turnoff2 100, 0, 0
+	turnoff2 105, 0, 0
 	turnoff3 107
 	turnoff3 110
 	schedule(300, .1, 1)
